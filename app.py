@@ -427,8 +427,7 @@ with tab_admin:
                     st.success(msg) if ok else st.error(msg)
     elif entered_admin_pin:
         st.error("Incorrect Admin PIN.")
-
-            action = st.radio(
+                    action = st.radio(
                 "Action",
                 [
                     "Update locked starting weight",
@@ -454,4 +453,3 @@ with tab_admin:
                         st.rerun()
                     else:
                         st.error(msg)
-
