@@ -3,14 +3,25 @@ import hashlib
 import hmac
 import os
 import secrets
-import sqlite3
 from typing import Optional
 
+import gspread
 import pandas as pd
 import streamlit as st
 
-DB_PATH = os.environ.get("CHALLENGE_DB_PATH", "challenge.db")
-ADMIN_PIN = os.environ.get("ADMIN_PIN", "admin1234")
+ADMIN_PIN = st.secrets.get("ADMIN_PIN", os.environ.get("ADMIN_PIN", "112358"))
+SHEET_ID = st.secrets.get("GSHEET_ID", os.environ.get("GSHEET_ID", ""))
+
+PARTICIPANTS_HEADERS = [
+    "id",
+    "display_name",
+    "pin_salt",
+    "pin_hash",
+    "start_weight",
+    "start_locked_at",
+    "created_at",
+]
+WEIGH_INS_HEADERS = ["id", "participant_id", "weight", "recorded_at"]
 
 st.set_page_config(
     page_title="Biggest Loser — % Challenge",
@@ -19,39 +30,31 @@ st.set_page_config(
 )
 
 
-def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+@st.cache_resource
+def get_sheets():
+    if "gcp_service_account" not in st.secrets or not SHEET_ID:
+        st.error("Missing gcp_service_account or GSHEET_ID in Streamlit Secrets.")
+        st.stop()
+    gc = gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+    sh = gc.open_by_key(SHEET_ID)
+    p_ws = sh.worksheet("participants")
+    w_ws = sh.worksheet("weigh_ins")
+    if p_ws.row_values(1) != PARTICIPANTS_HEADERS:
+        p_ws.update("A1:G1", [PARTICIPANTS_HEADERS])
+    if w_ws.row_values(1) != WEIGH_INS_HEADERS:
+        w_ws.update("A1:D1", [WEIGH_INS_HEADERS])
+    return p_ws, w_ws
 
 
-def init_db() -> None:
-    with get_conn() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS participants (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                display_name TEXT UNIQUE NOT NULL,
-                pin_salt TEXT NOT NULL,
-                pin_hash TEXT NOT NULL,
-                start_weight REAL,
-                start_locked_at TEXT,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS weigh_ins (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                participant_id INTEGER NOT NULL,
-                weight REAL NOT NULL,
-                recorded_at TEXT NOT NULL,
-                FOREIGN KEY (participant_id) REFERENCES participants(id) ON DELETE CASCADE
-            )
-            """
-        )
+def load_tables() -> tuple[list[dict], list[dict]]:
+    p_ws, w_ws = get_sheets()
+    return p_ws.get_all_records(), w_ws.get_all_records()
+
+
+def next_id(rows: list[dict]) -> int:
+    if not rows:
+        return 1
+    return max(int(r.get("id") or 0) for r in rows) + 1
 
 
 def hash_pin(pin: str, salt: Optional[str] = None) -> tuple[str, str]:
@@ -77,95 +80,90 @@ def register_participant(name: str, pin: str) -> tuple[bool, str]:
     if not pin.isdigit() or len(pin) < 4:
         return False, "PIN must be at least 4 digits."
 
-    salt, pin_hash = hash_pin(pin)
-    try:
-        with get_conn() as conn:
-            conn.execute(
-                """
-                INSERT INTO participants (display_name, pin_salt, pin_hash, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (clean_name, salt, pin_hash, now_iso()),
-            )
-        return True, f"Account created for '{clean_name}'. You can now log in."
-    except sqlite3.IntegrityError:
+    p_ws, _ = get_sheets()
+    rows = p_ws.get_all_records()
+    if any(str(r.get("display_name", "")).lower() == clean_name.lower() for r in rows):
         return False, "That display name is already taken."
+
+    salt, pin_hash = hash_pin(pin)
+    new_row = [
+        next_id(rows),
+        clean_name,
+        salt,
+        pin_hash,
+        "",
+        "",
+        now_iso(),
+    ]
+    p_ws.append_row(new_row, value_input_option="USER_ENTERED")
+    return True, f"Account created for '{clean_name}'. You can now log in."
 
 
 def authenticate(name: str, pin: str) -> Optional[dict]:
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM participants WHERE LOWER(display_name) = LOWER(?)",
-            (name.strip(),),
-        ).fetchone()
-    if row and verify_pin(pin, row["pin_salt"], row["pin_hash"]):
-        return dict(row)
+    rows, _ = load_tables()
+    for r in rows:
+        if str(r.get("display_name", "")).lower() == name.strip().lower():
+            if verify_pin(pin, str(r.get("pin_salt", "")), str(r.get("pin_hash", ""))):
+                return r
     return None
 
 
 def set_starting_weight(participant_id: int, weight: float) -> tuple[bool, str]:
     if weight <= 0:
         return False, "Weight must be greater than 0."
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT start_weight FROM participants WHERE id = ?",
-            (participant_id,),
-        ).fetchone()
-        if row is None:
-            return False, "Participant not found."
-        if row["start_weight"] is not None:
-            return False, "Starting weight is already locked. Ask the admin to reset it if there was a typo."
-        ts = now_iso()
-        conn.execute(
-            "UPDATE participants SET start_weight = ?, start_locked_at = ? WHERE id = ?",
-            (round(weight, 2), ts, participant_id),
-        )
-        conn.execute(
-            "INSERT INTO weigh_ins (participant_id, weight, recorded_at) VALUES (?, ?, ?)",
-            (participant_id, round(weight, 2), ts),
-        )
-    return True, "Starting weight locked in!"
+    p_ws, w_ws = get_sheets()
+    p_rows = p_ws.get_all_records()
+    w_rows = w_ws.get_all_records()
+
+    for idx, r in enumerate(p_rows, start=2):
+        if int(r["id"]) == participant_id:
+            if str(r.get("start_weight", "")).strip() != "":
+                return False, "Starting weight is already locked. Ask the admin to reset it if there was a typo."
+            ts = now_iso()
+            val = round(weight, 2)
+            p_ws.update(f"E{idx}:F{idx}", [[val, ts]])
+            w_ws.append_row(
+                [next_id(w_rows), participant_id, val, ts],
+                value_input_option="USER_ENTERED",
+            )
+            return True, "Starting weight locked in!"
+    return False, "Participant not found."
 
 
 def add_weigh_in(participant_id: int, weight: float) -> tuple[bool, str]:
     if weight <= 0:
         return False, "Weight must be greater than 0."
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT start_weight FROM participants WHERE id = ?",
-            (participant_id,),
-        ).fetchone()
-        if row is None or row["start_weight"] is None:
-            return False, "Please set and lock your starting weight first."
-        conn.execute(
-            "INSERT INTO weigh_ins (participant_id, weight, recorded_at) VALUES (?, ?, ?)",
-            (participant_id, round(weight, 2), now_iso()),
-        )
+    p_ws, w_ws = get_sheets()
+    p_rows = p_ws.get_all_records()
+    w_rows = w_ws.get_all_records()
+
+    participant = next((r for r in p_rows if int(r["id"]) == participant_id), None)
+    if not participant or str(participant.get("start_weight", "")).strip() == "":
+        return False, "Please set and lock your starting weight first."
+
+    w_ws.append_row(
+        [next_id(w_rows), participant_id, round(weight, 2), now_iso()],
+        value_input_option="USER_ENTERED",
+    )
     return True, "Check-in saved!"
 
 
 def get_private_history(participant_id: int) -> pd.DataFrame:
-    with get_conn() as conn:
-        p = conn.execute(
-            "SELECT start_weight FROM participants WHERE id = ?",
-            (participant_id,),
-        ).fetchone()
-        rows = conn.execute(
-            """
-            SELECT weight, recorded_at
-            FROM weigh_ins
-            WHERE participant_id = ?
-            ORDER BY id ASC
-            """,
-            (participant_id,),
-        ).fetchall()
-
-    if not rows or not p or p["start_weight"] is None:
+    p_rows, w_rows = load_tables()
+    p = next((r for r in p_rows if int(r["id"]) == participant_id), None)
+    if not p or str(p.get("start_weight", "")).strip() == "":
         return pd.DataFrame()
 
     start_w = float(p["start_weight"])
+    entries = sorted(
+        [r for r in w_rows if int(r["participant_id"]) == participant_id],
+        key=lambda x: int(x["id"]),
+    )
+    if not entries:
+        return pd.DataFrame()
+
     data = []
-    for idx, r in enumerate(rows):
+    for idx, r in enumerate(entries):
         w = float(r["weight"])
         pct_lost = ((start_w - w) / start_w) * 100.0
         data.append(
@@ -180,39 +178,30 @@ def get_private_history(participant_id: int) -> pd.DataFrame:
 
 
 def get_public_scoreboard() -> pd.DataFrame:
-    with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT
-                p.id,
-                p.display_name,
-                p.start_weight,
-                (SELECT w.weight FROM weigh_ins w
-                 WHERE w.participant_id = p.id
-                 ORDER BY w.id DESC LIMIT 1) AS latest_weight,
-                (SELECT w.recorded_at FROM weigh_ins w
-                 WHERE w.participant_id = p.id
-                 ORDER BY w.id DESC LIMIT 1) AS last_updated,
-                (SELECT COUNT(*) FROM weigh_ins w
-                 WHERE w.participant_id = p.id) AS total_entries
-            FROM participants p
-            WHERE p.start_weight IS NOT NULL
-            """
-        ).fetchall()
-
+    p_rows, w_rows = load_tables()
     board = []
-    for r in rows:
-        start_w = float(r["start_weight"])
-        latest_w = r["latest_weight"]
-        if latest_w is None or start_w <= 0:
+    for p in p_rows:
+        raw_start = str(p.get("start_weight", "")).strip()
+        if raw_start == "":
             continue
-        pct_lost = ((start_w - float(latest_w)) / start_w) * 100.0
+        start_w = float(raw_start)
+        if start_w <= 0:
+            continue
+        pid = int(p["id"])
+        entries = sorted(
+            [r for r in w_rows if int(r["participant_id"]) == pid],
+            key=lambda x: int(x["id"]),
+        )
+        if not entries:
+            continue
+        latest = entries[-1]
+        pct_lost = ((start_w - float(latest["weight"])) / start_w) * 100.0
         board.append(
             {
-                "Name": r["display_name"],
+                "Name": p["display_name"],
                 "% Lost": round(pct_lost, 2),
-                "Check-Ins": max(0, int(r["total_entries"]) - 1),
-                "Last Updated": r["last_updated"][:10] if r["last_updated"] else "-",
+                "Check-Ins": max(0, len(entries) - 1),
+                "Last Updated": str(latest.get("recorded_at", ""))[:10] or "-",
             }
         )
 
@@ -224,59 +213,58 @@ def get_public_scoreboard() -> pd.DataFrame:
     return df
 
 
+def _delete_weigh_ins_for_participant(w_ws, participant_id: int) -> None:
+    vals = w_ws.get_all_values()
+    rows_to_delete = [
+        idx
+        for idx, row in enumerate(vals[1:], start=2)
+        if row and str(row[1]).strip() == str(participant_id)
+    ]
+    for idx in reversed(rows_to_delete):
+        w_ws.delete_rows(idx)
+
+
 def admin_unlock_start_weight(display_name: str, new_start_weight: Optional[float]) -> tuple[bool, str]:
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT id FROM participants WHERE LOWER(display_name) = LOWER(?)",
-            (display_name.strip(),),
-        ).fetchone()
-        if not row:
-            return False, "Participant not found."
-        pid = row["id"]
-        if new_start_weight is None:
-            conn.execute(
-                "UPDATE participants SET start_weight = NULL, start_locked_at = NULL WHERE id = ?",
-                (pid,),
-            )
-            conn.execute("DELETE FROM weigh_ins WHERE participant_id = ?", (pid,))
-            return True, f"Reset starting weight & history for '{display_name}'."
-        if new_start_weight <= 0:
-            return False, "Weight must be greater than 0."
-        ts = now_iso()
-        conn.execute(
-            "UPDATE participants SET start_weight = ?, start_locked_at = ? WHERE id = ?",
-            (round(new_start_weight, 2), ts, pid),
-        )
-        first = conn.execute(
-            "SELECT id FROM weigh_ins WHERE participant_id = ? ORDER BY id ASC LIMIT 1",
-            (pid,),
-        ).fetchone()
-        if first:
-            conn.execute(
-                "UPDATE weigh_ins SET weight = ? WHERE id = ?",
-                (round(new_start_weight, 2), first["id"]),
-            )
-        else:
-            conn.execute(
-                "INSERT INTO weigh_ins (participant_id, weight, recorded_at) VALUES (?, ?, ?)",
-                (pid, round(new_start_weight, 2), ts),
-            )
-        return True, f"Updated locked starting weight for '{display_name}'."
+    p_ws, w_ws = get_sheets()
+    p_rows = p_ws.get_all_records()
+    target_idx = next(
+        (idx for idx, r in enumerate(p_rows, start=2) if str(r["display_name"]).lower() == display_name.strip().lower()),
+        None,
+    )
+    if target_idx is None:
+        return False, "Participant not found."
+    pid = int(p_rows[target_idx - 2]["id"])
+
+    if new_start_weight is None:
+        p_ws.update(f"E{target_idx}:F{target_idx}", [["", ""]])
+        _delete_weigh_ins_for_participant(w_ws, pid)
+        return True, f"Reset starting weight & history for '{display_name}'."
+
+    if new_start_weight <= 0:
+        return False, "Weight must be greater than 0."
+    ts = now_iso()
+    val = round(new_start_weight, 2)
+    p_ws.update(f"E{target_idx}:F{target_idx}", [[val, ts]])
+    _delete_weigh_ins_for_participant(w_ws, pid)
+    w_rows = w_ws.get_all_records()
+    w_ws.append_row([next_id(w_rows), pid, val, ts], value_input_option="USER_ENTERED")
+    return True, f"Updated locked starting weight for '{display_name}'."
 
 
 def admin_delete_participant(display_name: str) -> tuple[bool, str]:
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT id FROM participants WHERE LOWER(display_name) = LOWER(?)",
-            (display_name.strip(),),
-        ).fetchone()
-        if not row:
-            return False, "Participant not found."
-        conn.execute("DELETE FROM participants WHERE id = ?", (row["id"],))
-        return True, f"Deleted account '{display_name}'."
+    p_ws, w_ws = get_sheets()
+    p_rows = p_ws.get_all_records()
+    target_idx = next(
+        (idx for idx, r in enumerate(p_rows, start=2) if str(r["display_name"]).lower() == display_name.strip().lower()),
+        None,
+    )
+    if target_idx is None:
+        return False, "Participant not found."
+    pid = int(p_rows[target_idx - 2]["id"])
+    _delete_weigh_ins_for_participant(w_ws, pid)
+    p_ws.delete_rows(target_idx)
+    return True, f"Deleted account '{display_name}'."
 
-
-init_db()
 
 if "user_id" not in st.session_state:
     st.session_state.user_id = None
@@ -324,7 +312,7 @@ with tab_checkin:
                 if submitted:
                     user = authenticate(name, pin)
                     if user:
-                        st.session_state.user_id = user["id"]
+                        st.session_state.user_id = int(user["id"])
                         st.session_state.user_name = user["display_name"]
                         st.rerun()
                     else:
@@ -352,13 +340,11 @@ with tab_checkin:
             st.session_state.user_name = None
             st.rerun()
 
-        with get_conn() as conn:
-            p_row = conn.execute(
-                "SELECT start_weight, start_locked_at FROM participants WHERE id = ?",
-                (pid,),
-            ).fetchone()
-
-        if p_row["start_weight"] is None:
+        p_rows, _ = load_tables()
+        p_row = next((r for r in p_rows if int(r["id"]) == pid), None)
+        if not p_row:
+            st.warning("Account not found. Please log out.")
+        elif str(p_row.get("start_weight", "")).strip() == "":
             st.warning(
                 "Set your **starting weight**. Once saved, it will be **locked** "
                 "so the baseline stays fair for everyone."
@@ -378,9 +364,10 @@ with tab_checkin:
                         else:
                             st.error(msg)
         else:
+            start_w = float(p_row["start_weight"])
             st.success(
-                f"Starting weight locked at **{p_row['start_weight']:.1f} lbs** "
-                f"(on {p_row['start_locked_at']}). Only you can see this number."
+                f"Starting weight locked at **{start_w:.1f} lbs** "
+                f"(on {p_row.get('start_locked_at', '')}). Only you can see this number."
             )
             with st.form("checkin_form"):
                 cw = st.number_input(
@@ -388,7 +375,7 @@ with tab_checkin:
                     min_value=50.0,
                     max_value=800.0,
                     step=0.1,
-                    value=float(p_row["start_weight"]),
+                    value=start_w,
                 )
                 submitted = st.form_submit_button("Save Weekly Check-In")
                 if submitted:
@@ -417,8 +404,8 @@ with tab_admin:
     entered_admin_pin = st.text_input("Admin PIN", type="password")
     if entered_admin_pin and hmac.compare_digest(entered_admin_pin, ADMIN_PIN):
         st.success("Admin mode unlocked.")
-        with get_conn() as conn:
-            names = [r["display_name"] for r in conn.execute("SELECT display_name FROM participants ORDER BY display_name")]
+        p_rows, _ = load_tables()
+        names = sorted(str(r["display_name"]) for r in p_rows)
         if not names:
             st.info("No participants registered yet.")
         else:
