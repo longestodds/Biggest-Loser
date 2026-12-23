@@ -421,4 +421,33 @@ with tab_admin:
             names = [r["display_name"] for r in conn.execute("SELECT display_name FROM participants ORDER BY display_name")]
         if not names:
             st.info("No participants registered yet.")
-        else
+        else:
+            target = st.selectbox("Select Participant", names)
+            action = st.radio(
+                "Action",
+                [
+                    "Update locked starting weight",
+                    "Reset participant completely",
+                    "Delete account permanently",
+                ],
+                horizontal=True,
+            )
+            if action == "Update locked starting weight":
+                new_sw = st.number_input("Corrected Starting Weight (lbs)", min_value=50.0, max_value=800.0, step=0.1, value=200.0)
+                if st.button("Apply Correction"):
+                    ok, msg = admin_unlock_start_weight(target, new_sw)
+                    st.success(msg) if ok else st.error(msg)
+            elif action == "Reset participant completely":
+                if st.button("Reset Starting Weight & Check-Ins"):
+                    ok, msg = admin_unlock_start_weight(target, None)
+                    st.success(msg) if ok else st.error(msg)
+            else:
+                if st.button("Permanently Delete Account"):
+                    ok, msg = admin_delete_participant(target)
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+    elif entered_admin_pin:
+        st.error("Incorrect Admin PIN.")
