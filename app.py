@@ -413,33 +413,6 @@ with tab_admin:
             target = st.selectbox("Select Participant", names)
             action = st.radio(
                 "Action",
-                ["Update locked starting weight", "Reset participant completely"],
-                horizontal=True,
-            )
-            if action == "Update locked starting weight":
-                new_sw = st.number_input("Corrected Starting Weight (lbs)", min_value=50.0, max_value=800.0, step=0.1, value=200.0)
-                if st.button("Apply Correction"):
-                    ok, msg = admin_unlock_start_weight(target, new_sw)
-                    st.success(msg) if ok else st.error(msg)
-            else:
-                if st.button("Reset Starting Weight & Check-Ins"):
-                    ok, msg = admin_unlock_start_weight(target, None)
-                    st.success(msg) if ok else st.error(msg)
-    elif entered_admin_pin:
-        st.error("Incorrect Admin PIN.")
-
-def admin_delete_participant(display_name: str) -> tuple[bool, str]:
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT id FROM participants WHERE LOWER(display_name) = LOWER(?)",
-            (display_name.strip(),),
-        ).fetchone()
-        if not row:
-            return False, "Participant not found."
-        conn.execute("DELETE FROM participants WHERE id = ?", (row["id"],))
-        return True, f"Deleted account '{display_name}'."
-            action = st.radio(
-                "Action",
                 [
                     "Update locked starting weight",
                     "Reset participant completely",
@@ -464,3 +437,5 @@ def admin_delete_participant(display_name: str) -> tuple[bool, str]:
                         st.rerun()
                     else:
                         st.error(msg)
+    elif entered_admin_pin:
+        st.error("Incorrect Admin PIN.")
