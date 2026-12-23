@@ -427,7 +427,18 @@ with tab_admin:
                     st.success(msg) if ok else st.error(msg)
     elif entered_admin_pin:
         st.error("Incorrect Admin PIN.")
-                    action = st.radio(
+
+def admin_delete_participant(display_name: str) -> tuple[bool, str]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM participants WHERE LOWER(display_name) = LOWER(?)",
+            (display_name.strip(),),
+        ).fetchone()
+        if not row:
+            return False, "Participant not found."
+        conn.execute("DELETE FROM participants WHERE id = ?", (row["id"],))
+        return True, f"Deleted account '{display_name}'."
+            action = st.radio(
                 "Action",
                 [
                     "Update locked starting weight",
