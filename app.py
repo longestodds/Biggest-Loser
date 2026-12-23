@@ -9,7 +9,8 @@ from typing import Optional
 import pandas as pd
 import streamlit as st
 
-ADMIN_PIN = os.environ.get("ADMIN_PIN", "admin1234")  # Change in production!
+DB_PATH = os.environ.get("CHALLENGE_DB_PATH", "challenge.db")
+ADMIN_PIN = os.environ.get("ADMIN_PIN", "admin1234")
 
 st.set_page_config(
     page_title="Biggest Loser — % Challenge",
@@ -18,9 +19,6 @@ st.set_page_config(
 )
 
 
-# ---------------------------------------------------------------------------
-# Database Setup & Security Helpers
-# ---------------------------------------------------------------------------
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -72,9 +70,6 @@ def now_iso() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
-# ---------------------------------------------------------------------------
-# Data Operations
-# ---------------------------------------------------------------------------
 def register_participant(name: str, pin: str) -> tuple[bool, str]:
     clean_name = name.strip()
     if len(clean_name) < 2:
@@ -125,7 +120,6 @@ def set_starting_weight(participant_id: int, weight: float) -> tuple[bool, str]:
             "UPDATE participants SET start_weight = ?, start_locked_at = ? WHERE id = ?",
             (round(weight, 2), ts, participant_id),
         )
-        # Record baseline as first entry so history is complete
         conn.execute(
             "INSERT INTO weigh_ins (participant_id, weight, recorded_at) VALUES (?, ?, ?)",
             (participant_id, round(weight, 2), ts),
@@ -186,8 +180,6 @@ def get_private_history(participant_id: int) -> pd.DataFrame:
 
 
 def get_public_scoreboard() -> pd.DataFrame:
-    """Returns ONLY display names, % lost, check-in count, and last update.
-    Raw weights are never returned from this function."""
     with get_conn() as conn:
         rows = conn.execute(
             """
@@ -228,7 +220,6 @@ def get_public_scoreboard() -> pd.DataFrame:
         return pd.DataFrame()
 
     df = pd.DataFrame(board).sort_values(by="% Lost", ascending=False).reset_index(drop=True)
-    # Standard competition ranking (ties share the same rank)
     df.insert(0, "Rank", df["% Lost"].rank(method="min", ascending=False).astype(int))
     return df
 
@@ -256,7 +247,6 @@ def admin_unlock_start_weight(display_name: str, new_start_weight: Optional[floa
             "UPDATE participants SET start_weight = ?, start_locked_at = ? WHERE id = ?",
             (round(new_start_weight, 2), ts, pid),
         )
-        # Update earliest weigh-in entry if it exists
         first = conn.execute(
             "SELECT id FROM weigh_ins WHERE participant_id = ? ORDER BY id ASC LIMIT 1",
             (pid,),
@@ -274,9 +264,6 @@ def admin_unlock_start_weight(display_name: str, new_start_weight: Optional[floa
         return True, f"Updated locked starting weight for '{display_name}'."
 
 
-# ---------------------------------------------------------------------------
-# UI Layout
-# ---------------------------------------------------------------------------
 init_db()
 
 if "user_id" not in st.session_state:
@@ -292,7 +279,6 @@ st.caption(
 
 tab_board, tab_checkin, tab_admin = st.tabs(["📊 Scoreboard", "🔒 Private Check-In", "🛠️ Admin"])
 
-# --- TAB 1: PUBLIC SCOREBOARD ---
 with tab_board:
     st.subheader("Leaderboard (% Body Weight Lost)")
     board_df = get_public_scoreboard()
@@ -314,7 +300,6 @@ with tab_board:
             },
         )
 
-# --- TAB 2: PRIVATE CHECK-IN ---
 with tab_checkin:
     if st.session_state.user_id is None:
         auth_mode = st.radio("Account", ["Log In", "Create New Account"], horizontal=True)
@@ -415,7 +400,6 @@ with tab_checkin:
                     },
                 )
 
-# --- TAB 3: ADMIN ---
 with tab_admin:
     st.subheader("Admin Override (Fix Starting Weight Typos)")
     entered_admin_pin = st.text_input("Admin PIN", type="password")
