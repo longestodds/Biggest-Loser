@@ -9,7 +9,6 @@ from typing import Optional
 import pandas as pd
 import streamlit as st
 
-DB_PATH = os.environ.get("CHALLENGE_DB_PATH", "challenge.db")
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "admin1234")  # Change in production!
 
 st.set_page_config(
